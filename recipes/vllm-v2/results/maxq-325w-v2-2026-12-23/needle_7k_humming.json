@@ -1,0 +1,17 @@
+{
+  "passkey": "591427",
+  "answer": "591427",
+  "exact_match": true,
+  "usage": {
+    "prompt_tokens": 7162,
+    "total_tokens": 7182,
+    "completion_tokens": 20,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "created_cache_tokens": 6912
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 12
+    }
+  }
+}
