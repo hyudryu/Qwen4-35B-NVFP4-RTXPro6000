@@ -1,0 +1,46 @@
+--- orig/mamba_utils.py	2026-12-23 02:37:15.714230903 -0600
++++ overlay/mamba_utils.py	2026-12-23 01:51:59.864642451 -0600
+@@ -351,6 +351,43 @@
+     # state_block_stride which is the page stride and can exceed the
+     # actual data when the state tensor uses as_strided page padding.
+     copy_size = state_inner_size * state_elem_size
++    if state_elem_size == 2 and (copy_size & 32767) == 0:
++        first_magic = tl.load(src_addr.to(tl.pointer_type(tl.uint64)))
++        if first_magic == 0x7FC151577FC24744:
++            num_heads = (copy_size // 32768).to(tl.int32)
++            cols = tl.arange(0, 128)
++            for h in range(tile_idx, num_heads, TEMPORAL_TILES):
++                head_byte_off = h.to(tl.int64) * 32768
++                src_head_addr = src_addr + head_byte_off
++                dst_head_addr = dst_addr + head_byte_off
++                head_magic = tl.load(src_head_addr.to(tl.pointer_type(tl.uint64)))
++                base_slot = tl.load((src_head_addr + 8).to(tl.pointer_type(tl.int32))).to(tl.int64)
++                n_deltas = tl.load((src_head_addr + 12).to(tl.pointer_type(tl.int32)))
++                if head_magic == 0x7FC151577FC24744 and base_slot > 0 and n_deltas > 0 and n_deltas <= 8:
++                    base_head_addr = state_base_addr + base_slot * state_block_stride + head_byte_off
++                    base_bf16 = base_head_addr.to(tl.pointer_type(tl.bfloat16))
++                    dst_bf16 = dst_head_addr.to(tl.pointer_type(tl.bfloat16))
++                    dec_ptr = (src_head_addr + 16).to(tl.pointer_type(tl.float32))
++                    for rev_v in tl.range(0, 128, loop_unroll_factor=1):
++                        v = 127 - rev_v
++                        row_val = tl.load(base_bf16 + v * 128 + cols).to(tl.float32)
++                        for d in range(0, n_deltas):
++                            dec = tl.load(dec_ptr + d)
++                            ku_ptr = (src_head_addr + 256 + d * 1024).to(tl.pointer_type(tl.float32))
++                            k_vec = tl.load(ku_ptr + cols)
++                            u_val = tl.load(ku_ptr + 128 + v)
++                            row_val = (dec * row_val + u_val * k_vec).to(tl.bfloat16).to(tl.float32)
++                        tl.store(dst_bf16 + v * 128 + cols, row_val.to(tl.bfloat16))
++                else:
++                    _memcpy_u64_tiled(
++                        src_head_addr,
++                        dst_head_addr,
++                        32768,
++                        tile_idx - tile_idx,
++                        COPY_BLOCK_SIZE=COPY_BLOCK_SIZE,
++                        NUM_TILES=1,
++                    )
++            return
+     _memcpy_u64_tiled(
+         src_addr,
+         dst_addr,

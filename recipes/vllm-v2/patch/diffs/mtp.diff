@@ -1,0 +1,175 @@
+--- orig/mtp.py	2026-12-23 02:37:15.714719959 -0600
++++ overlay/mtp.py	2026-12-23 02:20:45.944041950 -0600
+@@ -63,6 +63,162 @@
+ )
+ 
+ 
++
++import os as _os
++from vllm.model_executor.layers.fused_moe import RoutedExperts as _RoutedExperts
++from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig as _FusedMoEConfig
++from vllm.model_executor.layers.fused_moe.oracle.fp8 import select_fp8_moe_backend as _select_fp8_moe_backend
++from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import select_nvfp4_moe_backend as _select_nvfp4_moe_backend
++from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod as _UnquantizedFusedMoEMethod
++from vllm.model_executor.layers.linear import LinearBase as _LinearBase, UnquantizedLinearMethod as _UnquantizedLinearMethod
++from vllm.model_executor.layers.quantization.base_config import QuantizationConfig as _QuantizationConfig, QuantizeMethodBase as _QuantizeMethodBase
++from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerBlockOnlineMoEMethod as _Fp8PerBlockOnlineMoEMethod
++from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase as _OnlineMoEMethodBase
++from vllm.model_executor.layers.quantization.online.nvfp4 import Nvfp4OnlineMoEMethod as _Nvfp4OnlineMoEMethod
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kFp8Dynamic128Sym as _kFp8Dynamic128Sym,
++    kFp8Static128BlockSym as _kFp8Static128BlockSym,
++    kNvfp4Dynamic as _kNvfp4Dynamic,
++    kNvfp4Static as _kNvfp4Static,
++)
++
++
++class _Sm120Fp8MtpMoEMethod(_Fp8PerBlockOnlineMoEMethod):
++    """Online 128x128 Block-FP8 quantization of Qwen4ExpMTP's 1.61 GB BF16 routed experts on SM120."""
++    uses_meta_device = False
++
++    def __init__(self, *, moe: _FusedMoEConfig):
++        _OnlineMoEMethodBase.__init__(self, moe)
++        self.weight_block_size = [128, 128]
++        self.block_quant = True
++        self.weight_scale_name = "weight_scale_inv"
++        use_a16 = moe.moe_backend in ("humming", "marlin")
++        act_key = None if use_a16 else _kFp8Dynamic128Sym
++        self.fp8_backend, self.experts_cls = _select_fp8_moe_backend(
++            config=self.moe,
++            weight_key=_kFp8Static128BlockSym,
++            activation_key=act_key,
++            allow_vllm_cutlass=False,
++        )
++
++    def create_weights(
++        self,
++        layer: torch.nn.Module,
++        num_experts: int,
++        hidden_size: int,
++        intermediate_size_per_partition: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ):
++        layer.num_experts = num_experts
++        layer.orig_dtype = params_dtype
++        layer.params_dtype = params_dtype
++        layer.weight_block_size = None
++        layer.w13_input_scale = None
++        layer.w2_input_scale = None
++        _UnquantizedFusedMoEMethod.create_weights(
++            self,
++            layer,
++            num_experts,
++            hidden_size,
++            intermediate_size_per_partition,
++            params_dtype,
++            **extra_weight_attrs,
++        )
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        super().process_weights_after_loading(layer)
++        torch.cuda.empty_cache()
++
++
++class _Sm120Nvfp4MtpMoEMethod(_Nvfp4OnlineMoEMethod):
++    """Online NVFP4 quantization of Qwen4ExpMTP's 1.61 GB BF16 routed experts on SM120."""
++    uses_meta_device = False
++
++    def __init__(self, *, moe: _FusedMoEConfig):
++        _OnlineMoEMethodBase.__init__(self, moe)
++        use_a16 = moe.moe_backend in ("humming", "marlin")
++        self.activation_quant_key = None if use_a16 else _kNvfp4Dynamic
++        self.nvfp4_backend, self.experts_cls = _select_nvfp4_moe_backend(
++            config=self.moe,
++            weight_key=_kNvfp4Static,
++            activation_key=self.activation_quant_key,
++        )
++
++    def create_weights(
++        self,
++        layer: torch.nn.Module,
++        num_experts: int,
++        hidden_size: int,
++        intermediate_size_per_partition: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ):
++        layer.num_experts = num_experts
++        layer.orig_dtype = params_dtype
++        layer.params_dtype = params_dtype
++        layer.weight_block_size = None
++        _UnquantizedFusedMoEMethod.create_weights(
++            self,
++            layer,
++            num_experts,
++            hidden_size,
++            intermediate_size_per_partition,
++            params_dtype,
++            **extra_weight_attrs,
++        )
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if getattr(layer, "_already_called_process_weights_after_loading", False):
++            return
++        self._quantize_weights(layer, layer.w13_weight.data, layer.w2_weight.data)
++        self._setup_kernel(layer)
++        layer._already_called_process_weights_after_loading = True
++        torch.cuda.empty_cache()
++
++
++class _Qwen4MtpOnlineQuantConfig(_QuantizationConfig):
++    """Online MoE quantization wrapper (default 128x128 Block-FP8 Humming W8A16) for BF16 MTP drafter weights."""
++
++    def __init__(self, mode: str = "fp8", base_quant_config: _QuantizationConfig | None = None):
++        super().__init__()
++        self._mode = mode
++        self._base = base_quant_config
++
++    def get_name(self):
++        return "online"
++
++    def get_supported_act_dtypes(self):
++        return [torch.bfloat16, torch.float16]
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return 80
++
++    @classmethod
++    def get_config_filenames(cls) -> list[str]:
++        return []
++
++    @classmethod
++    def from_config(cls, config: dict) -> "_Qwen4MtpOnlineQuantConfig":
++        return cls()
++
++    def get_quant_method(
++        self, layer: torch.nn.Module, prefix: str
++    ) -> _QuantizeMethodBase | None:
++        if isinstance(layer, _RoutedExperts):
++            if self._mode == "nvfp4":
++                return _Sm120Nvfp4MtpMoEMethod(moe=layer.moe_config)
++            return _Sm120Fp8MtpMoEMethod(moe=layer.moe_config)
++        if self._base is not None:
++            base_m = self._base.get_quant_method(layer, prefix)
++            if base_m is not None:
++                return base_m
++        if isinstance(layer, (_LinearBase, ParallelLMHead)):
++            return _UnquantizedLinearMethod()
++        return None
++
++
+ def _remap_ignored_layers(
+     ignored_layers: list[str],
+     mtp_start_layer_idx: int,
+@@ -132,6 +288,9 @@
+         raise ValueError("speculative_config.draft_model_config must be set")
+ 
+     draft_quant_config = get_draft_quant_config(vllm_config)
++    _mtp_quant_mode = _os.environ.get("VLLM_QWEN4_MTP_MOE_QUANT", "fp8").strip().lower()
++    if _mtp_quant_mode in ("fp8", "nvfp4") and not isinstance(draft_quant_config, _Qwen4MtpOnlineQuantConfig):
++        draft_quant_config = _Qwen4MtpOnlineQuantConfig(mode=_mtp_quant_mode, base_quant_config=draft_quant_config)
+ 
+     # inject packed and ignored modules to the quantization config of draft model
+     if draft_quant_config is not None:

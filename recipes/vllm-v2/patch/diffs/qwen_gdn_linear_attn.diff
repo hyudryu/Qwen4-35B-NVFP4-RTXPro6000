@@ -1,0 +1,158 @@
+--- orig/qwen_gdn_linear_attn.py	2026-12-23 02:37:15.713630880 -0600
++++ overlay/qwen_gdn_linear_attn.py	2026-12-23 01:49:51.913606861 -0600
+@@ -156,10 +156,154 @@
+     )
+ 
+ 
++
++# --- SM120 V2 Lazy Rank-1 Speculative GDN MTP Kernel ---
++import ctypes as _ctypes
++
++_LAZY_GDN_LIB = None
++_LAZY_GDN_ENABLED = os.getenv("VLLM_QWEN4_LAZY_GDN", "1") != "0"
++
++def _get_lazy_gdn_lib():
++    global _LAZY_GDN_LIB
++    if _LAZY_GDN_LIB is not None:
++        return _LAZY_GDN_LIB
++    so_path = os.getenv("VLLM_QWEN4_GDN_SO", "/opt/qwen4_v2/libqwen4_gdn_mtp_sm120.so")
++    if not os.path.exists(so_path):
++        _LAZY_GDN_LIB = False
++        return False
++    lib = _ctypes.CDLL(so_path)
++    lib.launch_qwen4_lazy_gdn_mtp_sm120.argtypes = [
++        _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
++        _ctypes.c_int, _ctypes.c_int,
++        _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
++        _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
++        _ctypes.c_int64, _ctypes.c_int64, _ctypes.c_int64, _ctypes.c_int64,
++        _ctypes.c_int64, _ctypes.c_int32, _ctypes.c_int64,
++        _ctypes.c_float, _ctypes.c_float,
++        _ctypes.c_int32, _ctypes.c_int32, _ctypes.c_int32,
++        _ctypes.c_int32, _ctypes.c_int32, _ctypes.c_int32, _ctypes.c_void_p,
++    ]
++    lib.launch_qwen4_lazy_gdn_mtp_sm120.restype = _ctypes.c_int
++    lib.launch_qwen4_materialize_lazy_gdn_slots.argtypes = [
++        _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_int64,
++        _ctypes.c_int32, _ctypes.c_int32, _ctypes.c_void_p,
++    ]
++    lib.launch_qwen4_materialize_lazy_gdn_slots.restype = _ctypes.c_int
++    _LAZY_GDN_LIB = lib
++    return lib
++
++def _maybe_materialize_lazy_gdn_slots(state: torch.Tensor, slot_indices: torch.Tensor | None) -> None:
++    if not _LAZY_GDN_ENABLED or slot_indices is None or not state.is_cuda:
++        return
++    if state.dtype != torch.bfloat16 or state.dim() != 4 or state.shape[2:] != (128, 128):
++        return
++    lib = _get_lazy_gdn_lib()
++    if not lib:
++        return
++    idx_i32 = slot_indices.reshape(-1)
++    if idx_i32.numel() == 0:
++        return
++    if idx_i32.dtype != torch.int32 or not idx_i32.is_contiguous():
++        idx_i32 = idx_i32.to(torch.int32).contiguous()
++    stream = _ctypes.c_void_p(torch.cuda.current_stream(state.device).cuda_stream)
++    rc = lib.launch_qwen4_materialize_lazy_gdn_slots(
++        state.data_ptr(), idx_i32.data_ptr(), state.stride(0),
++        int(idx_i32.numel()), int(state.shape[1]), stream
++    )
++    if rc != 0:
++        raise RuntimeError(f"launch_qwen4_materialize_lazy_gdn_slots failed: {rc}")
++
++_orig_gather_initial_states = gather_initial_states
++def gather_initial_states(ssm_state, state_indices, has_initial_state):
++    _maybe_materialize_lazy_gdn_slots(ssm_state, state_indices)
++    return _orig_gather_initial_states(ssm_state, state_indices, has_initial_state)
++
++_orig_fused_recurrent_packed = fused_recurrent_gated_delta_rule_packed_decode
++def fused_recurrent_gated_delta_rule_packed_decode(*args, **kwargs):
++    st = kwargs.get("initial_state")
++    idx = kwargs.get("ssm_state_indices")
++    if st is not None and idx is not None:
++        _maybe_materialize_lazy_gdn_slots(st, idx)
++    return _orig_fused_recurrent_packed(*args, **kwargs)
++
++_orig_fused_sigmoid_update = fused_sigmoid_gating_delta_rule_update
++def fused_sigmoid_gating_delta_rule_update(*args, **kwargs):
++    st = kwargs.get("initial_state")
++    idx = kwargs.get("ssm_state_indices")
++    cu = kwargs.get("cu_seqlens")
++    if st is not None and idx is not None:
++        active_idx = idx[: max(0, int(cu.numel()) - 1)] if cu is not None else idx
++        _maybe_materialize_lazy_gdn_slots(st, active_idx)
++    return _orig_fused_sigmoid_update(*args, **kwargs)
++
++def _qwen4_lazy_gdn_mtp_op(
++    mixed_qkv: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    state_indices: torch.Tensor,
++    cu_seqlens: torch.Tensor,
++    num_accepted_tokens: torch.Tensor,
++    state: torch.Tensor,
++    output_gate: torch.Tensor,
++    norm_weight: torch.Tensor,
++    out: torch.Tensor | None = None,
++    scale: float = 128**-0.5,
++    norm_eps: float = 1e-6,
++    output_gate_activation: str = "silu",
++    enable_pdl: bool = True,
++) -> torch.Tensor:
++    lib = _get_lazy_gdn_lib()
++    if (
++        lib
++        and _LAZY_GDN_ENABLED
++        and state.dtype == torch.bfloat16
++        and mixed_qkv.dtype == torch.bfloat16
++        and state.dim() == 4
++        and state.shape[2:] == (128, 128)
++        and state_indices.dim() == 2
++        and state_indices.shape[1] <= 8
++    ):
++        if out is None:
++            out = torch.empty_like(output_gate)
++        B = int(state_indices.shape[0])
++        if B == 0:
++            return out
++        HV, V = int(out.shape[1]), int(out.shape[2])
++        H = (int(mixed_qkv.shape[1]) - HV * V) // 256
++        stream = _ctypes.c_void_p(torch.cuda.current_stream(state.device).cuda_stream)
++        rc = lib.launch_qwen4_lazy_gdn_mtp_sm120(
++            mixed_qkv.data_ptr(), a.data_ptr(), b.data_ptr(),
++            A_log.data_ptr(), dt_bias.data_ptr(),
++            int(A_log.dtype == torch.bfloat16), int(dt_bias.dtype == torch.bfloat16),
++            state_indices.data_ptr(), cu_seqlens.data_ptr(), num_accepted_tokens.data_ptr(),
++            state.data_ptr(), output_gate.data_ptr(), norm_weight.data_ptr(), out.data_ptr(),
++            int(mixed_qkv.stride(0)), int(a.stride(0)), int(b.stride(0)), int(state.stride(0)),
++            int(state_indices.stride(0)), int(state_indices.shape[1]), int(output_gate.stride(0)),
++            float(scale), float(norm_eps),
++            B, H, HV,
++            int(output_gate_activation == "sigmoid"),
++            int(bool(enable_pdl)),
++            0,
++            stream,
++        )
++        if rc != 0:
++            raise RuntimeError(f"launch_qwen4_lazy_gdn_mtp_sm120 failed: {rc}")
++        return out
++    return ops.fused_gdn_decode_post_conv_mtp(
++        mixed_qkv=mixed_qkv, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
++        state_indices=state_indices, cu_seqlens=cu_seqlens,
++        num_accepted_tokens=num_accepted_tokens, state=state,
++        output_gate=output_gate, norm_weight=norm_weight, out=out,
++        scale=scale, norm_eps=norm_eps,
++        output_gate_activation=output_gate_activation, enable_pdl=enable_pdl,
++    )
++
+ def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
+     if current_platform.is_rocm():
+         return fused_gdn_decode_post_conv_mtp_triton
+-    return ops.fused_gdn_decode_post_conv_mtp
++    return _qwen4_lazy_gdn_mtp_op
+ 
+ 
+ def xpu_gdn_kernel_available() -> bool:

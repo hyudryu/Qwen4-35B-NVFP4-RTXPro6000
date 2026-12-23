@@ -1,87 +1,80 @@
 # Qwen4-35B-NVFP4-RTXPro6000
 
-Single-GPU (`TP=1`) serving recipe and SM120 fused kernels for [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) with vLLM on **1× NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB GDDR7) — full 1,048,576-token context, native NVFP4 KV cache + FP8 QSA indexer cache, RAM-pinned FP8 Engram/PLE, and MTP speculative decoding (`index_share_for_mtp_iteration=true`).
+Single-GPU (`TP=1`) serving recipes and SM120 fused kernels for [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) with vLLM on **1× NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GB GDDR7) — full 1,048,576-token context, native NVFP4 KV cache + FP8 QSA indexer cache, RAM-pinned FP8 Engram/PLE, and MTP speculative decoding (`index_share_for_mtp_iteration=true`).
 
-Built directly on top of the SM120 fused kernel stack developed in [`hyudryu/Qwen4-35B-FP8-RTXPro6000`](https://github.com/hyudryu/Qwen4-35B-FP8-RTXPro6000) (`recipes/vllm-v2`).
+Built on top of the SM120 fused kernel stack from [`hyudryu/Qwen4-35B-FP8-RTXPro6000`](https://github.com/hyudryu/Qwen4-35B-FP8-RTXPro6000) (`recipes/vllm-v2`).
 
-- **V1 SM120 Fused Kernels (1× GPU, TP1, RAM Engram):** [`recipes/vllm-v1/`](recipes/vllm-v1) — `vllm/vllm-openai:qwen4` (`v0.1.dev26393+gf247de72b`) with SM120 Split-K PDL Triton `hc_down_silu` (`4 <= M <= 64`), SM120 PDL `hc_up_gate_mix_triton` (`M >= 33`), SM120 `shared_expert_gate` `(1, 2048)` PDL Triton `gemv_n1`, `gdn_qkvz` cliff padding, `--moe-backend humming` (W4A16, default) or `flashinfer_cutlass` (W4A4), `--mamba-ssm-cache-dtype bfloat16` (FP32 recurrence), and lossless `draft_lm_head_quantization: "nvfp4"` (target `lm_head` remains BF16).
+- **V2 SM120 Lazy Rank-1 GDN + Block-FP8 Humming MTP MoE (Recommended — [`recipes/vllm-v2/`](recipes/vllm-v2)):** Adds a custom SM120 CUDA kernel (`qwen4_gdn_mtp_sm120.cu`, `80` regs, 0 spill, 3 CTAs/SM, PDL + `__stcs`) that eliminates 2 of 3 full `[32, 128, 128]` BF16 GDN SSM state writes per MTP step via lazy rank-1 `(decay, k, u)` delta records (**1.62–1.85×** faster GDN MTP decode inside CUDA graphs, saving **+5.16 to +10.60 ms/step** at `C128–C256`), a Triton 512-token prefix-cache boundary materializer in `mamba_utils.py` (`1 ULP` accuracy across block boundaries), online `128×128` Block-FP8 quantization of `mtp.layers.0.mlp.experts` onto `HummingIndexedExperts [w=float8e4m3, a=none]` (**+2.0 GiB** extra KV cache), FP8 `CutlassFP8ScaledMMLinearKernel` draft `lm_head`, and 1,024-token full CUDA graphs (`max_decode_cudagraph_capture_requests=336`). Reaches **8,574.5 tok/s** median *(peak **8,602.7 tok/s**)* on 1,536-token production coding tasks (`bench/coding.py`) and **11,082.2 tok/s** steady coding (**11,140.3 tok/s** 3-workload mean) on `bench/step_matrix.py` on **1× 325 W Max-Q GPU**.
+- **V1 SM120 Fused Kernels ([`recipes/vllm-v1/`](recipes/vllm-v1)):** Baseline SM120 HyperConnection (`hc_down_silu` Split-K PDL, `hc_up_gate_mix_triton`), `shared_expert_gate` PDL `gemv_n1`, `gdn_qkvz` cliff padding, `--moe-backend humming` (W4A16), and BF16 GDN SSM cache (`7,693.7 tok/s` at `C256` on `bench/coding.py`).
 
-## Headline summary (1× 325 W Max-Q GPU, TP1, RAM Engram, NVFP4 KV)
+## Headline summary — V2 vs V1 (1× 325 W Max-Q GPU ONLY, TP1, RAM Engram, NVFP4 KV)
 
-All numbers below are measured on **ONE GPU ONLY** (NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 325 W power cap, `sm_120`, 96 GB GDDR7).
+All numbers below are measured on **ONE GPU ONLY** (NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 325 W power cap, `sm_120`, 96 GB GDDR7, second GPU idle).
 
-| Metric | **NVFP4 TP1 V1 (`Humming W4A16`)** | FP8 TP1 V2 (`Humming W8A16`, same 325 W GPU) | Delta |
+| Metric | **NVFP4 TP1 V2 (`recipes/vllm-v2`)** | NVFP4 TP1 V1 (`recipes/vllm-v1`) | V2 vs V1 Delta |
 |---|---:|---:|---:|
-| **GPUs / Weight VRAM** | **1× (25.18 GiB weights)** | 1× (~45.5 GiB weights) | **−20.3 GiB** |
-| **KV pool (1M concurrency)** | **59.41 GiB · 8.74M tok (8.34×)** | 45.0 GiB · 6.79M tok (6.47×) | **+28.7% KV** |
-| **Step Matrix Mean C1 (1024t)** | **390.2 tok/s · 6.05 ms** | 345.4 tok/s · 6.52 ms *(512t)* | **+13.0%** |
-| **Step Matrix Mean C8 (1024t)** | **1,959.5 tok/s · 9.83 ms** | 1,533.3 tok/s · 11.67 ms *(512t)* | **+27.8%** |
-| **Step Matrix Mean C16 (1024t)** | **3,012.5 tok/s · 12.85 ms** | 2,381.1 tok/s · 15.09 ms *(512t)* | **+26.5%** |
-| **Step Matrix Mean C32 (1024t)** | **4,816.8 tok/s · 16.13 ms** *(4,919.2 @ 512t)* | 3,728.1 tok/s · 19.30 ms *(512t)* | **+29–32%** |
-| **Step Matrix Mean C64 (1024t)** | **6,309.9 tok/s · 24.54 ms** *(6,436.1 @ 512t)* | 5,072.0 tok/s · 28.19 ms *(512t)* | **+24–27%** |
-| **Coding 1536t C1 (median)** | **378.4 tok/s** (`24.5 ms` TTFT) | — | — |
-| **Coding 1536t C32 (median)** | **3,892.1 tok/s** (`132.6/u`) | — | — |
-| **Prefill 1 × 64K** | **24,141 tok/s** | — | — |
-| **Prefill C8 × 8K (agg)** | **25,461 tok/s** | — | — |
+| **GPUs / Available KV Pool** | **1× GPU · 61.41 GiB KV (8.89M tok)** | 1× GPU · 59.41 GiB KV (8.74M tok) | **+2.00 GiB KV** |
+| **Coding 1536t C16 (3-round median)** | **2,627.8 tok/s** (`172.5/u`) | 2,568.6 tok/s (`168.8/u`) | **+2.3%** |
+| **Coding 1536t C32 (3-round median)** | **4,175.2 tok/s** *(peak 4,203.7 · `138.3/u`)* | 3,892.1 tok/s (`132.6/u`) | **+7.3%** |
+| **Coding 1536t C64 (3-round median)** | **5,680.6 tok/s** *(peak 5,703.0 · `96.3/u`)* | 5,348.1 tok/s (`89.2/u`) | **+6.2%** |
+| **Coding 1536t C128 (3-round median)** | **7,038.4 tok/s** *(pooled 7,240.6, peak 7,689.5 · `64.4/u`)* | 6,753.9 tok/s (`56.5/u`) | **+4.2% (+14.0%/u)** |
+| **Coding 1536t C256 (3-round median)** | **8,574.5 tok/s** *(peak **8,602.7** · `38.1/u`)* | 7,693.7 tok/s (`32.0/u`) | **+11.4% (+19.1%/u)** |
+| **Step Matrix Mean C32 (1024t)** | **4,981.7 tok/s · 15.57 ms** | 4,816.8 tok/s · 16.13 ms | **+3.4%** |
+| **Step Matrix Mean C64 (1024t)** | **6,955.4 tok/s · 22.37 ms** | 6,309.9 tok/s · 24.54 ms | **+10.2%** |
+| **Step Matrix Mean C128 (1024t)** | **9,406.9 tok/s · 32.97 ms** *(Coding **9,196.5**)* | — | — |
+| **Step Matrix Mean C256 (1024t)** | **11,140.3 tok/s · 55.36 ms** *(Coding **11,082.2**, e2e **10,611.5**)* | — | — |
+| **Prefill 1 × 64K / C8 × 8K** | **24,091 / 25,444 tok/s** | 24,141 / 25,461 tok/s | Parity |
 
-## Decode speeds — Coding 1,536t (`bench/coding.py`, 1× 325 W Max-Q, NVFP4 KV)
+## V2 Decode speeds — Actual Coding Tasks 1,536t (`bench/coding.py`, 1× 325 W Max-Q, TP1)
 
-Each request has a ~255-token coding prompt and generates 1,536 tokens (temperature 0, thinking on, cold prefix verified). Aggregate = total completion tokens / batch wall time, median across 3 rounds.
+Each request solves a self-contained Python/TypeScript/Rust/Go concurrency engineering task + unit tests (~256 prompt tokens) and generates 1,536 tokens (`temperature=0`, thinking on, unique per-request `cache_salt`, `cached_tokens == 0` cold prefix verified). Aggregate = total completion tokens / simultaneous-batch wall time, median across 3 rounds.
 
-| Concurrency | Aggregate (tok/s) | Per-user apparent decode | Median TTFT | Accepted / draft |
-|---|---:|---:|---:|---:|
-| **C1** | **378.4** *(peak 390.3)* | 380.7 tok/s | 24.5 ms | 1.31 |
-| **C4** | **1,033.7** | 267.9 tok/s | 44.8 ms | 1.18 |
-| **C8** | **1,677.7** | 218.4 tok/s | 80.7 ms | 1.17 |
-| **C16** | **2,568.6** | 168.8 tok/s | 159.7 ms | 1.18 |
-| **C32** | **3,892.1** *(peak 3,996.1)* | 132.6 tok/s | 294.3 ms | 1.19 |
+| Concurrency | V2 Aggregate (tok/s) | V1 Aggregate (tok/s) | V2 Per-user apparent decode | Median TTFT | Accepted / draft (Accept %) |
+|---|---:|---:|---:|---:|---:|
+| **C1** | **350.9** *(peak 357.8)* | 378.4 | 352.8 tok/s | 26.7 ms | 1.28 (63.8%) |
+| **C4** | **982.2** *(peak 990.5)* | 1,033.7 | 253.0 tok/s | 56.9 ms | 1.20 (59.9%) |
+| **C8** | **1,684.8** *(peak 1,716.1)* | 1,677.7 | 221.5 tok/s | 74.4 ms | 1.20 (59.9%) |
+| **C16** | **2,627.8** *(peak 2,651.9)* | 2,568.6 | 172.5 tok/s | 158.6 ms | 1.22 (60.8%) |
+| **C32** | **4,175.2** *(peak 4,203.7)* | 3,892.1 | 138.3 tok/s | 299.9 ms | 1.20 (59.8%) |
+| **C64** | **5,680.6** *(peak 5,703.0)* | 5,348.1 | 96.3 tok/s | 449.9 ms | 1.20 (59.9%) |
+| **C128** | **7,038.4** *(pooled 7,240.6, peak 7,689.5)* | 6,753.9 | 64.4 tok/s | 1,033.4 ms | 1.17 (58.7%) |
+| **C256** | **8,574.5** *(peak **8,602.7**)* | 7,693.7 | **38.1 tok/s** | 1,650.9 ms | 1.16 (57.9%) |
 
-## Decode matrix — Prose / Coding / Counting (`bench/step_matrix.py`, 1× 325 W Max-Q, 1,024 out tokens)
+## V2 Decode matrix — Prose / Coding / Counting (`bench/step_matrix.py`, 1× 325 W Max-Q, 1,024 out tokens)
 
-### Mean & per-workload breakdown (`Humming W4A16`, 1,024 out tokens)
-
-| Concurrency | **Mean (agg · ms/step · tok/step)** | Prose | Coding | Counting |
+| Concurrency | **V2 Mean (agg · ms/step · tok/step)** | Prose | Coding | Counting |
 |---|---|---|---|---|
-| **C1** | **390.2 · 6.05 ms · 2.36** | 308.5 · 6.0 ms · 1.86 | 393.9 · 6.1 ms · 2.38 | 468.1 · 6.1 ms · 2.84 |
-| **C2** | **710.8 · 6.83 ms · 2.43** | 560.9 · 6.8 ms · 1.91 | 740.3 · 6.9 ms · 2.55 | 831.3 · 6.8 ms · 2.83 |
-| **C4** | **1,184.5 · 8.09 ms · 2.39** | 944.5 · 8.1 ms · 1.91 | 1,172.8 · 8.2 ms · 2.42 | 1,436.2 · 7.9 ms · 2.85 |
-| **C8** | **1,959.5 · 9.83 ms · 2.40** | 1,556.0 · 9.8 ms · 1.91 | 1,891.1 · 10.2 ms · 2.42 | 2,431.4 · 9.4 ms · 2.87 |
-| **C16** | **3,012.5 · 12.85 ms · 2.41** | 2,411.9 · 12.8 ms · 1.93 | 2,869.2 · 13.5 ms · 2.42 | 3,756.4 · 12.3 ms · 2.88 |
-| **C32** | **4,816.8 · 16.13 ms · 2.42** | 3,845.3 · 16.0 ms · 1.92 | 4,581.4 · 17.1 ms · 2.45 | 6,023.7 · 15.3 ms · 2.88 |
-| **C64** | **6,309.9 · 24.54 ms · 2.41** | 5,030.6 · 24.4 ms · 1.92 | 6,142.8 · 25.5 ms · 2.45 | 7,756.5 · 23.7 ms · 2.87 |
+| **C1** | **375.9 · 6.45 ms · 2.43** | 305.2 · 6.4 ms · 1.96 | 401.8 · 6.4 ms · 2.59 | 420.7 · 6.5 ms · 2.73 |
+| **C2** | **684.4 · 7.16 ms · 2.45** | 546.5 · 7.1 ms · 1.95 | 704.4 · 7.2 ms · 2.53 | 802.3 · 7.1 ms · 2.87 |
+| **C4** | **1,128.0 · 8.67 ms · 2.44** | 916.0 · 8.6 ms · 1.97 | 1,116.3 · 8.9 ms · 2.47 | 1,351.7 · 8.5 ms · 2.88 |
+| **C8** | **1,963.3 · 9.91 ms · 2.43** | 1,580.2 · 9.9 ms · 1.95 | 1,893.0 · 10.3 ms · 2.44 | 2,416.7 · 9.6 ms · 2.89 |
+| **C16** | **3,045.4 · 12.78 ms · 2.42** | 2,451.2 · 12.7 ms · 1.95 | 2,900.5 · 13.4 ms · 2.43 | 3,784.5 · 12.2 ms · 2.89 |
+| **C32** | **4,981.7 · 15.57 ms · 2.41** | 4,000.4 · 15.5 ms · 1.93 | **4,730.8 · 16.4 ms · 2.42** | 6,213.8 · 14.9 ms · 2.89 |
+| **C64** | **6,955.4 · 22.37 ms · 2.43** | 5,585.8 · 22.1 ms · 1.93 | **6,736.4 · 23.4 ms · 2.46** | 8,544.0 · 21.6 ms · 2.89 |
+| **C128** | **9,406.9 · 32.97 ms · 2.42** | 7,613.4 · 32.6 ms · 1.94 | **9,196.5 · 34.1 ms · 2.45** *(e2e 8,748.2)* | 11,410.8 · 32.3 ms · 2.88 |
+| **C256** | **11,140.3 · 55.36 ms · 2.41** | 9,019.7 · 54.9 ms · 1.93 | **11,082.2 · 56.3 ms · 2.44** *(e2e 10,611.5)* | **13,319.0 · 55.0 ms · 2.86** |
 
-### MoE backend comparison: `Humming W4A16` vs `FlashInfer W4A4` (1× 325 W Max-Q, 512 out tokens)
-
-| Concurrency | **Humming W4A16** (`--moe-backend humming`) | **FlashInfer W4A4** (`--moe-backend flashinfer_cutlass`) | Winner |
-|---|---:|---:|---|
-| **C1** | **388.8 tok/s (`6.06 ms`)** | 357.6 tok/s (`6.51 ms`) | Humming (+8.7%) |
-| **C8** | **2,001.0 tok/s (`9.62 ms`)** | 1,905.4 tok/s (`10.09 ms`) | Humming (+5.0%) |
-| **C16** | **3,084.8 tok/s (`12.44 ms`)** | 3,015.4 tok/s (`12.60 ms`) | Humming (+2.3%) |
-| **C32** | 4,919.2 tok/s (`15.60 ms`) | **4,920.4 tok/s (`15.56 ms`)** | Tie |
-| **C64** | 6,436.1 tok/s (`23.88 ms`) | **6,614.7 tok/s (`23.04 ms`)** | FlashInfer (+2.8%) |
-
-`Humming W4A16` is the default in [`recipes/vllm-v1/serve.sh`](recipes/vllm-v1/serve.sh) because it wins C1–C16 by +2–9% and ties at C32 without quantizing activations. For sustained C64+ batching, set `MOE_BACKEND=flashinfer_cutlass`.
-
-## Prefill speeds (`bench/prefill.py`, 1× 325 W Max-Q, NVFP4 KV)
+## V2 Prefill speeds (`bench/prefill.py`, 1× 325 W Max-Q, NVFP4 KV)
 
 | Workload | Throughput (tok/s) | Median TTFT |
 |---|---:|---:|
-| `1 × 1K` | 22,078 | 46.4 ms |
-| `1 × 4K` | **25,151** | 162.9 ms |
-| `1 × 16K` | **24,541** | 667.6 ms |
-| `1 × 64K` | **24,141** | 2.71 s |
-| `1 × 128K` | **23,561** | 5.56 s |
-| `C1 × 8K` (agg) | **25,634** | 319.6 ms |
-| `C4 × 8K` (agg) | **25,548** | 1.28 s |
-| `C8 × 8K` (agg) | **25,461** | 2.57 s |
+| `1 × 1K` | 22,057 | 46.4 ms |
+| `1 × 4K` | **24,909** | 164.4 ms |
+| `1 × 16K` | **24,464** | 669.7 ms |
+| `1 × 64K` | **24,091** | 2.72 s |
+| `1 × 128K` | **23,486** | 5.58 s |
+| `C1 × 8K` (agg) | **25,653** | 319.3 ms |
+| `C4 × 8K` (agg) | **25,484** | 1.29 s |
+| `C8 × 8K` (agg) | **25,444** | 2.58 s |
 
-## Quick start (1× RTX PRO 6000)
+## Quick start (1× RTX PRO 6000, TP1)
 
 ```bash
-./recipes/vllm-v1/serve.sh
+# Recommended V2 recipe (auto-compiles qwen4_gdn_mtp_sm120.cu on first start):
+./recipes/vllm-v2/serve.sh
 
-# Or with FlashInfer W4A4 for C64+ batching:
-MOE_BACKEND=flashinfer_cutlass ./recipes/vllm-v1/serve.sh
+# Or point MODEL directly at a local checkpoint directory:
+MODEL=/path/to/Qwen4-35B-A3B-NVFP4 ./recipes/vllm-v2/serve.sh
 ```
 
-Full kernel patch notes, checkpoint quantization breakdown, and raw benchmark JSONs are in [`recipes/vllm-v1/README.md`](recipes/vllm-v1/README.md).
+Full V2 CUDA kernel architecture, 512-token prefix-cache boundary design, online MTP Block-FP8 details, and raw JSON results are in [`recipes/vllm-v2/README.md`](recipes/vllm-v2/README.md) (V1 baseline details remain in [`recipes/vllm-v1/README.md`](recipes/vllm-v1/README.md)).
