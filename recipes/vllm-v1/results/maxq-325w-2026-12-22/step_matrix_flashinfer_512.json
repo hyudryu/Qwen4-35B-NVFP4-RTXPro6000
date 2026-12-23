@@ -1,0 +1,250 @@
+{
+  "model": "qwen4-35b-nvfp4",
+  "max_tokens": 512,
+  "levels": [
+    1,
+    8,
+    16,
+    32,
+    64
+  ],
+  "rows": [
+    {
+      "workload": "prose",
+      "concurrency": 1,
+      "steady_aggregate_tps": 281.1619747906856,
+      "e2e_aggregate_tps": 278.8727661515031,
+      "per_user_tps": 281.1619747906856,
+      "ms_per_step": 6.503622795837633,
+      "tok_per_step": 1.8285714285714287,
+      "accept_pct": 41.42857142857143,
+      "ttft_p50_s": 0.01807244773954153,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "prose",
+      "concurrency": 8,
+      "steady_aggregate_tps": 1560.4418835555418,
+      "e2e_aggregate_tps": 1460.7906121147084,
+      "per_user_tps": 195.05523544444273,
+      "ms_per_step": 10.030390358807292,
+      "tok_per_step": 1.9564801530368245,
+      "accept_pct": 47.82400765184122,
+      "ttft_p50_s": 0.02997884200885892,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "prose",
+      "concurrency": 16,
+      "steady_aggregate_tps": 2461.4812392763156,
+      "e2e_aggregate_tps": 2345.7369021206223,
+      "per_user_tps": 153.84257745476972,
+      "ms_per_step": 12.573206488277554,
+      "tok_per_step": 1.9342944930276529,
+      "accept_pct": 46.71472465138265,
+      "ttft_p50_s": 0.06246391357854009,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "prose",
+      "concurrency": 32,
+      "steady_aggregate_tps": 4028.4795211018645,
+      "e2e_aggregate_tps": 3800.936382323353,
+      "per_user_tps": 125.88998503443327,
+      "ms_per_step": 15.407063001725808,
+      "tok_per_step": 1.9395949307118323,
+      "accept_pct": 46.979746535591616,
+      "ttft_p50_s": 0.07486375793814659,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "prose",
+      "concurrency": 64,
+      "steady_aggregate_tps": 5462.77282945953,
+      "e2e_aggregate_tps": 5178.435083181437,
+      "per_user_tps": 85.35582546030516,
+      "ms_per_step": 22.809284254350224,
+      "tok_per_step": 1.9469052856888043,
+      "accept_pct": 47.34526428444021,
+      "ttft_p50_s": 0.12567516369745135,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "coding",
+      "concurrency": 1,
+      "steady_aggregate_tps": 358.1842180787067,
+      "e2e_aggregate_tps": 354.6766994933196,
+      "per_user_tps": 358.1842180787067,
+      "ms_per_step": 6.514338755206158,
+      "tok_per_step": 2.333333333333333,
+      "accept_pct": 66.66666666666666,
+      "ttft_p50_s": 0.014970770105719566,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "coding",
+      "concurrency": 8,
+      "steady_aggregate_tps": 1853.1777428161845,
+      "e2e_aggregate_tps": 1819.9933670360401,
+      "per_user_tps": 231.64721785202306,
+      "ms_per_step": 10.513969522521052,
+      "tok_per_step": 2.4355317884729653,
+      "accept_pct": 71.77658942364825,
+      "ttft_p50_s": 0.024149619042873383,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "coding",
+      "concurrency": 16,
+      "steady_aggregate_tps": 2914.0488871695648,
+      "e2e_aggregate_tps": 2739.610713055411,
+      "per_user_tps": 182.1280554480978,
+      "ms_per_step": 13.117958051477018,
+      "tok_per_step": 2.3891481913652273,
+      "accept_pct": 69.45740956826137,
+      "ttft_p50_s": 0.06364386016502976,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "coding",
+      "concurrency": 32,
+      "steady_aggregate_tps": 4741.642917352663,
+      "e2e_aggregate_tps": 4400.1384623329395,
+      "per_user_tps": 148.17634116727072,
+      "ms_per_step": 16.30259647783027,
+      "tok_per_step": 2.415659097611324,
+      "accept_pct": 70.78295488056621,
+      "ttft_p50_s": 0.06400563381612301,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "coding",
+      "concurrency": 64,
+      "steady_aggregate_tps": 6415.7215274409855,
+      "e2e_aggregate_tps": 6079.214181030889,
+      "per_user_tps": 100.2456488662654,
+      "ms_per_step": 23.99039981783598,
+      "tok_per_step": 2.404933196300103,
+      "accept_pct": 70.24665981500515,
+      "ttft_p50_s": 0.09720142092555761,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "counting",
+      "concurrency": 1,
+      "steady_aggregate_tps": 433.4971920121591,
+      "e2e_aggregate_tps": 426.92797800168506,
+      "per_user_tps": 433.4971920121591,
+      "ms_per_step": 6.52536933085512,
+      "tok_per_step": 2.8287292817679557,
+      "accept_pct": 91.4364640883978,
+      "ttft_p50_s": 0.01875333022326231,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "counting",
+      "concurrency": 8,
+      "steady_aggregate_tps": 2302.494171719678,
+      "e2e_aggregate_tps": 2190.798597795133,
+      "per_user_tps": 287.81177146495975,
+      "ms_per_step": 9.7361906581047,
+      "tok_per_step": 2.8021902806297057,
+      "accept_pct": 90.10951403148528,
+      "ttft_p50_s": 0.02618437446653843,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "counting",
+      "concurrency": 16,
+      "steady_aggregate_tps": 3670.765142902396,
+      "e2e_aggregate_tps": 3470.4577912031364,
+      "per_user_tps": 229.42282143139974,
+      "ms_per_step": 12.10997697357022,
+      "tok_per_step": 2.778305084745763,
+      "accept_pct": 88.91525423728814,
+      "ttft_p50_s": 0.06311927735805511,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "counting",
+      "concurrency": 32,
+      "steady_aggregate_tps": 5991.097188920396,
+      "e2e_aggregate_tps": 5684.895337380364,
+      "per_user_tps": 187.22178715376236,
+      "ms_per_step": 14.958081304982674,
+      "tok_per_step": 2.800478714310138,
+      "accept_pct": 90.02393571550692,
+      "ttft_p50_s": 0.07218809565529227,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    },
+    {
+      "workload": "counting",
+      "concurrency": 64,
+      "steady_aggregate_tps": 7965.7196199192085,
+      "e2e_aggregate_tps": 7480.8703112830635,
+      "per_user_tps": 124.46436906123763,
+      "ms_per_step": 22.308930419392524,
+      "tok_per_step": 2.776666949080742,
+      "accept_pct": 88.83334745403711,
+      "ttft_p50_s": 0.12508582836017013,
+      "avg_completion_tokens": 512,
+      "continuous_usage": true
+    }
+  ],
+  "means": [
+    {
+      "concurrency": 1,
+      "mean_aggregate_tps": 357.6144616271838,
+      "mean_per_user_tps": 357.6144616271838,
+      "mean_ms_per_step": 6.514443627299637,
+      "mean_tok_per_step": 2.3302113478909057,
+      "mean_accept_pct": 66.51056739454529
+    },
+    {
+      "concurrency": 8,
+      "mean_aggregate_tps": 1905.3712660304682,
+      "mean_per_user_tps": 238.17140825380852,
+      "mean_ms_per_step": 10.093516846477682,
+      "mean_tok_per_step": 2.398067407379832,
+      "mean_accept_pct": 69.90337036899157
+    },
+    {
+      "concurrency": 16,
+      "mean_aggregate_tps": 3015.4317564494254,
+      "mean_per_user_tps": 188.4644847780891,
+      "mean_ms_per_step": 12.600380504441597,
+      "mean_tok_per_step": 2.3672492563795475,
+      "mean_accept_pct": 68.36246281897739
+    },
+    {
+      "concurrency": 32,
+      "mean_aggregate_tps": 4920.406542458308,
+      "mean_per_user_tps": 153.76270445182212,
+      "mean_ms_per_step": 15.55591359484625,
+      "mean_tok_per_step": 2.3852442475444313,
+      "mean_accept_pct": 69.26221237722159
+    },
+    {
+      "concurrency": 64,
+      "mean_aggregate_tps": 6614.737992273242,
+      "mean_per_user_tps": 103.3552811292694,
+      "mean_ms_per_step": 23.03620483052624,
+      "mean_tok_per_step": 2.3761684770232163,
+      "mean_accept_pct": 68.80842385116082
+    }
+  ]
+}

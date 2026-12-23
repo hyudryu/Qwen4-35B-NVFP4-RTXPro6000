@@ -1,0 +1,153 @@
+--- /tmp/qwen4_work/stock/deep_gemm_moe.py	2026-12-03 04:37:01.000000000 -0800
++++ recipes/vllm-v1/patch/deep_gemm_moe.py	2026-12-03 22:46:42.092015697 -0800
+@@ -37,6 +37,7 @@
+     kMxfp8Static,
+ )
+ from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
+ from vllm.utils.deep_gemm import (
+     DeepGemmQuantScaleFMT,
+     get_mk_alignment_for_contiguous_layout,
+@@ -136,6 +137,97 @@
+     return True
+ 
+ 
++
++
++@triton.jit
++def _silu_mul_quant_rows_kernel(
++    x_ptr,
++    rows_ptr,
++    topk_ptr,
++    out_ptr,
++    scale_ptr,
++    x_stride,
++    out_stride,
++    scale_stride_k,
++    num_out_rows,
++    clamp_limit,
++    D: tl.constexpr,
++    BLOCK: tl.constexpr,
++    FP8_MIN: tl.constexpr,
++    FP8_MAX: tl.constexpr,
++    HAS_CLAMP: tl.constexpr,
++):
++    if tl.load(topk_ptr + tl.program_id(0)) < 0:
++        return
++    row = tl.load(rows_ptr + tl.program_id(0)).to(tl.int64)
++    if row < 0 or row >= num_out_rows:
++        return
++    pack = tl.program_id(1)
++    cols = pack * 4 * BLOCK + tl.arange(0, 4 * BLOCK)
++    x_row = x_ptr + row * x_stride
++    gate = tl.load(x_row + cols).to(tl.float32)
++    up = tl.load(x_row + D + cols).to(tl.float32)
++    if HAS_CLAMP:
++        gate = tl.minimum(gate, clamp_limit)
++        up = tl.clamp(up, -clamp_limit, clamp_limit)
++    glu = gate / (1.0 + tl.exp(-gate))
++    y = (up * glu).to(tl.bfloat16).to(tl.float32)
++    y = tl.reshape(y, (4, BLOCK))
++    absmax = tl.max(tl.abs(y), axis=1)
++    scale_raw = tl.maximum(absmax / FP8_MAX, 1e-10)
++    exponent = tl.ceil(tl.log2(scale_raw))
++    scale = tl.math.exp2(exponent)
++    y_q = tl.clamp(y / scale[:, None], FP8_MIN, FP8_MAX)
++    tl.store(
++        out_ptr + row * out_stride + cols,
++        tl.reshape(y_q, (4 * BLOCK,)).to(out_ptr.dtype.element_ty),
++    )
++    scale_byte = tl.clamp(exponent + 127.0, 0.0, 255.0).to(tl.int32)
++    shifts = tl.arange(0, 4) * 8
++    packed = tl.sum(scale_byte << shifts, axis=0)
++    tl.store(scale_ptr + pack * scale_stride_k + row, packed)
++
++
++def silu_mul_quant_fp8_packed_rows(
++    input: torch.Tensor,
++    output_q: torch.Tensor,
++    rows: torch.Tensor,
++    topk_ids: torch.Tensor,
++    block_k: int,
++    clamp_limit: float | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Bit-exact SiLU*up + 1x128 UE8M0 FP8 quant on routed rows only."""
++    m_sum, n = input.shape
++    d = n // 2
++    packs = d // (4 * block_k)
++    aligned = ((m_sum + 3) // 4) * 4
++    scale = torch.empty_strided(
++        (m_sum, packs), (1, aligned), dtype=torch.int32, device=input.device
++    )
++    finfo = torch.finfo(torch.float8_e4m3fn)
++    num_rows = rows.numel()
++    if num_rows:
++        _silu_mul_quant_rows_kernel[(num_rows, packs)](
++            input,
++            rows,
++            topk_ids,
++            output_q,
++            scale,
++            input.stride(0),
++            output_q.stride(0),
++            scale.stride(1),
++            m_sum,
++            clamp_limit if clamp_limit is not None else 0.0,
++            D=d,
++            BLOCK=block_k,
++            FP8_MIN=finfo.min,
++            FP8_MAX=finfo.max,
++            HAS_CLAMP=clamp_limit is not None,
++            num_warps=4,
++        )
++    return output_q, scale
++
++
+ class DeepGemmExperts(mk.FusedMoEExpertsModular):
+     """DeepGemm-based fused MoE expert implementation."""
+ 
+@@ -246,6 +338,8 @@
+         activation: MoEActivation,
+         expert_ends: torch.Tensor | None = None,
+         expert_alignment: int = 0,
++        rows: torch.Tensor | None = None,
++        topk_ids: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         assert self.block_shape is not None
+         block_k = self.block_shape[1]
+@@ -265,6 +359,26 @@
+         # 1. DeepGemm UE8M0: fused gate+mul+clamp+quant+pack
+         if scale_fmt == DeepGemmQuantScaleFMT.UE8M0:
+             if fused_gated:
++                if (
++                    activation == MoEActivation.SILU
++                    and expert_ends is None
++                    and rows is not None
++                    and topk_ids is not None
++                    and rows.is_contiguous()
++                    and topk_ids.is_contiguous()
++                    and input.dtype == torch.bfloat16
++                    and activation_out_dim * 2 == N
++                    and activation_out_dim % (4 * block_k) == 0
++                    and rows.numel() < M_sum
++                ):
++                    return silu_mul_quant_fp8_packed_rows(
++                        input=input,
++                        output_q=output,
++                        rows=rows.view(-1),
++                        topk_ids=topk_ids.view(-1),
++                        block_k=block_k,
++                        clamp_limit=self.gemm1_clamp_limit,
++                    )
+                 return fused_silu_mul_fp8_quant_packed(
+                     input=input,
+                     output_q=output,
+@@ -416,6 +530,8 @@
+                 activation=activation,
+                 expert_ends=grouped_layout if use_psum_layout else None,
+                 expert_alignment=align_used if use_psum_layout else 0,
++                rows=inv_perm if (not use_psum_layout and expert_map is None) else None,
++                topk_ids=topk_ids,
+             )
+ 
+             mm2_out = _resize_cache(workspace2, (M_sum, K))
